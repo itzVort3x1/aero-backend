@@ -84,6 +84,12 @@ app:
     store: ${PRESENCE_STORE:redis}
     ttl-seconds: 45
 
+  prompt-catalog:
+    # "redis" (shared Upstash cache, direct DB fallback) or "none" (direct DB reads without cache)
+    cache-store: ${PROMPT_CATALOG_CACHE_STORE:${PRESENCE_STORE:redis}}
+    cache-ttl-seconds: ${PROMPT_CATALOG_CACHE_TTL_SECONDS:300}
+    admin-api-key: ${CATALOG_ADMIN_KEY:}
+
 management:
   endpoints:
     web:
