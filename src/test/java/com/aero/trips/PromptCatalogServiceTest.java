@@ -12,6 +12,11 @@ import org.springframework.transaction.support.TransactionOperations;
 import java.time.Duration;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -83,19 +88,17 @@ class PromptCatalogServiceTest {
         when(optionRepo.findAllByCategoryIdInAndActiveTrueOrderBySortOrderAscOptionKeyAsc(anyCollection()))
                 .thenReturn(ImmutableList.of(temples, nightlife, food, modBudget, slowPace));
 
-        // 1st read: cache miss -> loads from DB & populates Redis cache
-        PromptCatalogService.PromptCatalogResponse first = service.getActiveCatalog();
+        PromptCatalogReadPort.PromptCatalogResponse first = service.getActiveCatalog();
         assertNotNull(redisStore.get());
         assertEquals(3, first.categories().size());
         assertEquals(ImmutableList.of("interests", "budget", "pace"),
-                first.categories().stream().map(PromptCatalogService.PromptCategoryDto::key).collect(ImmutableList.toImmutableList()));
+                first.categories().stream().map(PromptCatalogReadPort.PromptCategoryDto::key).collect(ImmutableList.toImmutableList()));
         assertEquals(ImmutableList.of("food", "temples"),
-                first.categories().get(0).options().stream().map(PromptCatalogService.PromptOptionDto::id).collect(ImmutableList.toImmutableList()));
+                first.categories().get(0).options().stream().map(PromptCatalogReadPort.PromptOptionDto::id).collect(ImmutableList.toImmutableList()));
         assertTrue(first.categories().get(0).options().get(0).isDefault());
 
-        // 2nd read (even from another service instance with no JVM state): hits Redis cache, zero extra DB queries
         PromptCatalogService otherInstance = new PromptCatalogService(categoryRepo, optionRepo, cache, 300);
-        PromptCatalogService.PromptCatalogResponse cached = otherInstance.getActiveCatalog();
+        PromptCatalogReadPort.PromptCatalogResponse cached = otherInstance.getActiveCatalog();
         assertEquals(first.versionHash(), cached.versionHash());
         verify(categoryRepo, times(1)).findAllByActiveTrueOrderBySortOrderAscCategoryKeyAsc();
     }
@@ -112,7 +115,6 @@ class PromptCatalogServiceTest {
         PromptCategoryOptionEntity food = new PromptCategoryOptionEntity(
                 UUID.randomUUID(), INTERESTS_ID, "food", "Food", "Food", true, 1, true);
 
-        // Stateful tiny fake persistence backing mocked repos for update verification
         AtomicReference<PromptCategoryEntity> paceSlot = new AtomicReference<>();
         AtomicReference<PromptCategoryOptionEntity> paceOptSlot = new AtomicReference<>();
         AtomicBoolean txExecuted = new AtomicBoolean(false);
@@ -153,14 +155,12 @@ class PromptCatalogServiceTest {
         PromptCatalogService service = new PromptCatalogService(
                 categoryRepo, optionRepo, cache, trackingTx, 300);
 
-        // Warm initial cache with 1 category
         var initial = service.getActiveCatalog();
         assertEquals(1, initial.categories().size());
 
-        // Update/create 2nd category `pace` -> DB write + immediate Redis cache write-through
         var afterCategoryUpsert = service.upsertCategory(
                 "pace",
-                new PromptCatalogService.UpsertCategoryRequest(
+                new PromptCatalogWritePort.UpsertCategoryRequest(
                         "PACE",
                         PromptSelectionMode.SINGLE,
                         "SINGLE CHOICE",
@@ -168,7 +168,7 @@ class PromptCatalogServiceTest {
                         2,
                         true,
                         ImmutableList.of(
-                                new PromptCatalogService.UpsertCategoryOptionRequest(
+                                new PromptCatalogWritePort.UpsertCategoryOptionRequest(
                                         "slow", "Relaxed", "slow and scenic", true, 1, true)
                         )
                 )
@@ -177,24 +177,64 @@ class PromptCatalogServiceTest {
         assertEquals(2, afterCategoryUpsert.categories().size());
         assertNotEquals(initial.versionHash(), afterCategoryUpsert.versionHash());
 
-        // Reading immediately hits Redis cache and sees updated `pace` without another DB load
         var cachedAfterCategoryUpsert = service.getActiveCatalog();
         assertEquals(afterCategoryUpsert.versionHash(), cachedAfterCategoryUpsert.versionHash());
         assertEquals("slow and scenic",
                 cachedAfterCategoryUpsert.categories().get(1).options().get(0).promptValue());
         verify(categoryRepo, times(2)).findAllByActiveTrueOrderBySortOrderAscCategoryKeyAsc();
 
-        // Update single option under `pace` -> DB write + immediate Redis cache refresh
         var afterOptionUpsert = service.upsertOption(
                 "pace",
                 "slow",
-                new PromptCatalogService.UpsertOptionRequest(
+                new PromptCatalogWritePort.UpsertOptionRequest(
                         "Ultra Relaxed", "ultra-relaxed pace", true, 1, true)
         );
         assertNotEquals(afterCategoryUpsert.versionHash(), afterOptionUpsert.versionHash());
         assertEquals("ultra-relaxed pace",
                 service.getActiveCatalog().categories().get(1).options().get(0).promptValue());
         verify(categoryRepo, times(3)).findAllByActiveTrueOrderBySortOrderAscCategoryKeyAsc();
+    }
+
+    @Test
+    void coalescesConcurrentColdCacheMissesIntoSingleDatabaseLoad() throws Exception {
+        PromptCategoryRepository categoryRepo = mock(PromptCategoryRepository.class);
+        PromptCategoryOptionRepository optionRepo = mock(PromptCategoryOptionRepository.class);
+        AtomicReference<String> redisStore = new AtomicReference<>();
+        RedisPromptCatalogCache cache = new RedisPromptCatalogCache(backingRedis(redisStore), objectMapper());
+
+        PromptCategoryEntity interests = new PromptCategoryEntity(
+                INTERESTS_ID, "interests", "INTERESTS & VIBES", PromptSelectionMode.MULTI, "MULTI-SELECT", "Interests", 1, true);
+        PromptCategoryOptionEntity food = new PromptCategoryOptionEntity(
+                UUID.randomUUID(), INTERESTS_ID, "food", "Food", "Food", true, 1, true);
+
+        CountDownLatch dbEntered = new CountDownLatch(1);
+        CountDownLatch releaseDb = new CountDownLatch(1);
+        when(categoryRepo.findAllByActiveTrueOrderBySortOrderAscCategoryKeyAsc()).thenAnswer(inv -> {
+            dbEntered.countDown();
+            releaseDb.await(5, TimeUnit.SECONDS);
+            return ImmutableList.of(interests);
+        });
+        when(optionRepo.findAllByCategoryIdInAndActiveTrueOrderBySortOrderAscOptionKeyAsc(anyCollection()))
+                .thenReturn(ImmutableList.of(food));
+
+        PromptCatalogService service = new PromptCatalogService(categoryRepo, optionRepo, cache, 300);
+
+        try (ExecutorService pool = Executors.newFixedThreadPool(4)) {
+            Future<PromptCatalogReadPort.PromptCatalogResponse> f1 = pool.submit(service::getActiveCatalog);
+            assertTrue(dbEntered.await(5, TimeUnit.SECONDS));
+
+            Future<PromptCatalogReadPort.PromptCatalogResponse> f2 = pool.submit(service::getActiveCatalog);
+            Future<PromptCatalogReadPort.PromptCatalogResponse> f3 = pool.submit(service::getActiveCatalog);
+            Future<PromptCatalogReadPort.PromptCatalogResponse> f4 = pool.submit(service::getActiveCatalog);
+            releaseDb.countDown();
+
+            long expectedHash = f1.get(5, TimeUnit.SECONDS).versionHash();
+            assertEquals(expectedHash, f2.get(5, TimeUnit.SECONDS).versionHash());
+            assertEquals(expectedHash, f3.get(5, TimeUnit.SECONDS).versionHash());
+            assertEquals(expectedHash, f4.get(5, TimeUnit.SECONDS).versionHash());
+        }
+
+        verify(categoryRepo, times(1)).findAllByActiveTrueOrderBySortOrderAscCategoryKeyAsc();
     }
 
     @Test
@@ -222,7 +262,6 @@ class PromptCatalogServiceTest {
         service.getActiveCatalog();
         service.getActiveCatalog();
 
-        // Both reads hit DB cleanly when Redis is unavailable (never cached stale in JVM memory)
         verify(categoryRepo, times(2)).findAllByActiveTrueOrderBySortOrderAscCategoryKeyAsc();
     }
 }

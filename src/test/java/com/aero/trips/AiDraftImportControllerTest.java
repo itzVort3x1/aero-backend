@@ -1,5 +1,6 @@
 package com.aero.trips;
 
+import com.aero.common.AdminKeyGuard;
 import com.aero.common.GlobalExceptionHandler;
 import com.aero.common.JacksonConfig;
 import com.aero.identity.JwtAuthFilter;
@@ -41,13 +42,14 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-@WebMvcTest(AiDraftImportController.class)
+@WebMvcTest(controllers = {AiDraftImportController.class, PromptCatalogController.class})
 @Import({
         SecurityConfig.class,
         JwtAuthFilter.class,
         JwtService.class,
         JacksonConfig.class,
-        GlobalExceptionHandler.class
+        GlobalExceptionHandler.class,
+        AdminKeyGuard.class
 })
 @TestPropertySource(properties = {
         "app.auth.jwt-secret=test-hmac-secret-at-least-32-bytes-long",
@@ -85,28 +87,31 @@ class AiDraftImportControllerTest {
         }
 
         @Bean
+        ByoPromptBuilder byoPromptBuilder(PromptCatalogReadPort catalogReadPort) {
+            return new ByoPromptBuilder(catalogReadPort);
+        }
+
+        @Bean
         AiDraftImportService aiDraftImportService(
                 ObjectMapper objectMapper,
-                PromptCatalogService promptCatalogService) {
+                ByoPromptBuilder byoPromptBuilder) {
             return new AiDraftImportService(
-                    null, null, null, null, null, null, objectMapper, promptCatalogService
+                    null, null, null, null, null, null, objectMapper, byoPromptBuilder
             );
         }
     }
 
-    /**
-     * Simulates external cache storage (Redis) across calls in MVC tests without holding fallback state in service.
-     */
+    /** Simulates external Redis cache storage across calls in MVC tests. */
     static class StubExternalCache implements PromptCatalogCache {
-        private final AtomicReference<PromptCatalogService.PromptCatalogResponse> slot = new AtomicReference<>();
+        private final AtomicReference<PromptCatalogReadPort.PromptCatalogResponse> slot = new AtomicReference<>();
 
         @Override
-        public Optional<PromptCatalogService.PromptCatalogResponse> get() {
+        public Optional<PromptCatalogReadPort.PromptCatalogResponse> get() {
             return Optional.ofNullable(slot.get());
         }
 
         @Override
-        public void put(PromptCatalogService.PromptCatalogResponse catalog, Duration ttl) {
+        public void put(PromptCatalogReadPort.PromptCatalogResponse catalog, Duration ttl) {
             slot.set(catalog);
         }
 
@@ -224,7 +229,6 @@ class AiDraftImportControllerTest {
                 .andExpect(header().string("ETag", eTag))
                 .andExpect(header().string("Cache-Control", containsString("max-age=300")));
 
-        // Only 1 DB read because second GET hit cache via PromptCatalogService
         verify(categoryRepository, times(1)).findAllByActiveTrueOrderBySortOrderAscCategoryKeyAsc();
     }
 
@@ -232,7 +236,6 @@ class AiDraftImportControllerTest {
     void updatingCategoryRequiresAdminKeyAndImmediatelyUpdatesCacheAndEtag() throws Exception {
         String auth = bearerToken();
 
-        // Warm initial cache
         String initialEtag = mockMvc.perform(get("/api/trips/import/categories")
                         .header("Authorization", auth))
                 .andExpect(status().isOk())
@@ -240,7 +243,6 @@ class AiDraftImportControllerTest {
                 .getResponse()
                 .getHeader("ETag");
 
-        // Reject missing or wrong admin key
         mockMvc.perform(put("/api/trips/import/categories/pace")
                         .header("Authorization", auth)
                         .contentType(MediaType.APPLICATION_JSON)
@@ -258,10 +260,9 @@ class AiDraftImportControllerTest {
                                 """))
                 .andExpect(status().isForbidden());
 
-        // Authorized update persists to DB and immediately updates Redis cache
         String updatedEtag = mockMvc.perform(put("/api/trips/import/categories/pace")
                         .header("Authorization", auth)
-                        .header(AiDraftImportController.ADMIN_KEY_HEADER, "test-catalog-admin-secret")
+                        .header(AdminKeyGuard.ADMIN_KEY_HEADER, "test-catalog-admin-secret")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
@@ -285,7 +286,6 @@ class AiDraftImportControllerTest {
         assertNotNull(updatedEtag);
         assertNotEquals(initialEtag, updatedEtag);
 
-        // Next GET returns the updated 3 categories directly from cache (DB read count stays 2: initial load + write-through refresh)
         mockMvc.perform(get("/api/trips/import/categories")
                         .header("Authorization", auth)
                         .header("If-None-Match", initialEtag))
@@ -293,10 +293,9 @@ class AiDraftImportControllerTest {
                 .andExpect(header().string("ETag", updatedEtag))
                 .andExpect(jsonPath("$.categories[2].key").value("pace"));
 
-        // Update single option under `pace` and confirm cache refreshes immediately
         String optionUpdatedEtag = mockMvc.perform(put("/api/trips/import/categories/pace/options/slow")
                         .header("Authorization", auth)
-                        .header(AiDraftImportController.ADMIN_KEY_HEADER, "test-catalog-admin-secret")
+                        .header(AdminKeyGuard.ADMIN_KEY_HEADER, "test-catalog-admin-secret")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
@@ -314,10 +313,9 @@ class AiDraftImportControllerTest {
 
         assertNotEquals(updatedEtag, optionUpdatedEtag);
 
-        // Explicit cache refresh endpoint works when guarded by X-Admin-Key
         MvcResult refreshed = mockMvc.perform(post("/api/trips/import/categories/refresh")
                         .header("Authorization", auth)
-                        .header(AiDraftImportController.ADMIN_KEY_HEADER, "test-catalog-admin-secret"))
+                        .header(AdminKeyGuard.ADMIN_KEY_HEADER, "test-catalog-admin-secret"))
                 .andExpect(status().isOk())
                 .andExpect(header().string("ETag", optionUpdatedEtag))
                 .andReturn();
@@ -330,7 +328,7 @@ class AiDraftImportControllerTest {
 
         mockMvc.perform(put("/api/trips/import/categories/pace")
                         .header("Authorization", auth)
-                        .header(AiDraftImportController.ADMIN_KEY_HEADER, "test-catalog-admin-secret")
+                        .header(AdminKeyGuard.ADMIN_KEY_HEADER, "test-catalog-admin-secret")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {

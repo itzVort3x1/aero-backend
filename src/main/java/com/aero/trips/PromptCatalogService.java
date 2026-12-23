@@ -1,15 +1,9 @@
 package com.aero.trips;
 
-import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableListMultimap;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.hash.Hasher;
-import com.google.common.hash.Hashing;
-import jakarta.validation.Valid;
-import jakarta.validation.constraints.NotBlank;
-import jakarta.validation.constraints.NotNull;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
@@ -22,13 +16,15 @@ import java.time.Duration;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 
 /**
  * Loads active BYO-AI prompt categories and chip options from PostgreSQL, ordered by sort_order,
- * backed by a Redis cache (no in-memory catalog retention) and write-through cache refresh on updates.
+ * backed by a Redis cache with singleflight miss coalescing and write-through updates.
  */
 @Service
 public class PromptCatalogService implements PromptCatalogPort {
@@ -41,61 +37,12 @@ public class PromptCatalogService implements PromptCatalogPort {
             .comparingInt(PromptCategoryOptionEntity::getSortOrder)
             .thenComparing(PromptCategoryOptionEntity::getOptionKey);
 
-    public record PromptOptionDto(
-            String id,
-            String label,
-            String promptValue,
-            @JsonProperty("isDefault") boolean isDefault,
-            int sortOrder
-    ) {}
-
-    public record PromptCategoryDto(
-            String key,
-            String title,
-            PromptSelectionMode selectionMode,
-            String hintLabel,
-            String promptLabel,
-            int sortOrder,
-            ImmutableList<PromptOptionDto> options
-    ) {}
-
-    public record PromptCatalogResponse(
-            long versionHash,
-            ImmutableList<PromptCategoryDto> categories
-    ) {}
-
-    public record UpsertCategoryOptionRequest(
-            @NotBlank String id,
-            @NotBlank String label,
-            @NotBlank String promptValue,
-            @JsonProperty("isDefault") boolean isDefault,
-            int sortOrder,
-            Boolean active
-    ) {}
-
-    public record UpsertCategoryRequest(
-            @NotBlank String title,
-            @NotNull PromptSelectionMode selectionMode,
-            @NotBlank String hintLabel,
-            @NotBlank String promptLabel,
-            int sortOrder,
-            Boolean active,
-            ImmutableList<@Valid UpsertCategoryOptionRequest> options
-    ) {}
-
-    public record UpsertOptionRequest(
-            @NotBlank String label,
-            @NotBlank String promptValue,
-            @JsonProperty("isDefault") boolean isDefault,
-            int sortOrder,
-            Boolean active
-    ) {}
-
     private final PromptCategoryRepository categoryRepository;
     private final PromptCategoryOptionRepository optionRepository;
     private final PromptCatalogCache cache;
     private final TransactionOperations transactionOperations;
     private final Duration cacheTtl;
+    private final ReentrantLock refreshLock = new ReentrantLock();
 
     @Autowired
     public PromptCatalogService(
@@ -122,7 +69,17 @@ public class PromptCatalogService implements PromptCatalogPort {
     @Override
     @Transactional(readOnly = true)
     public PromptCatalogResponse getActiveCatalog() {
-        return cache.get().orElseGet(this::refreshCache);
+        Optional<PromptCatalogResponse> cached = cache.get();
+        if (cached.isPresent()) {
+            return cached.get();
+        }
+        // Coalesce concurrent cache misses to protect small DB connection pools (stampede prevention)
+        refreshLock.lock();
+        try {
+            return cache.get().orElseGet(this::loadAndCacheFromDatabase);
+        } finally {
+            refreshLock.unlock();
+        }
     }
 
     @Override
@@ -174,31 +131,22 @@ public class PromptCatalogService implements PromptCatalogPort {
                     .orElseThrow(() -> new ResponseStatusException(
                             HttpStatus.NOT_FOUND, "Prompt category not found: " + normalizedCategoryKey));
 
-            PromptCategoryOptionEntity option = optionRepository.findAllByCategoryId(category.getId())
+            PromptCategoryOptionEntity existing = optionRepository.findAllByCategoryId(category.getId())
                     .stream()
-                    .filter(existing -> normalizedOptionKey.equalsIgnoreCase(existing.getOptionKey()))
+                    .filter(opt -> normalizedOptionKey.equalsIgnoreCase(opt.getOptionKey()))
                     .findFirst()
-                    .map(existing -> {
-                        existing.update(
-                                req.label().trim(),
-                                req.promptValue().trim(),
-                                req.isDefault(),
-                                req.sortOrder(),
-                                optionActive
-                        );
-                        return existing;
-                    })
-                    .orElseGet(() -> new PromptCategoryOptionEntity(
-                            UUID.randomUUID(),
-                            category.getId(),
-                            normalizedOptionKey,
-                            req.label().trim(),
-                            req.promptValue().trim(),
-                            req.isDefault(),
-                            req.sortOrder(),
-                            optionActive
-                    ));
-            optionRepository.save(option);
+                    .orElse(null);
+
+            saveUpsertedOption(
+                    category.getId(),
+                    normalizedOptionKey,
+                    existing,
+                    req.label(),
+                    req.promptValue(),
+                    req.isDefault(),
+                    req.sortOrder(),
+                    optionActive
+            );
 
             category.touch();
             categoryRepository.save(category);
@@ -210,13 +158,22 @@ public class PromptCatalogService implements PromptCatalogPort {
     @Override
     @Transactional(readOnly = true)
     public PromptCatalogResponse refreshCache() {
-        PromptCatalogResponse fresh = loadCatalogFromDatabase();
-        cache.put(fresh, cacheTtl);
-        return fresh;
+        refreshLock.lock();
+        try {
+            return loadAndCacheFromDatabase();
+        } finally {
+            refreshLock.unlock();
+        }
     }
 
     public void evictCache() {
         cache.evict();
+    }
+
+    private PromptCatalogResponse loadAndCacheFromDatabase() {
+        PromptCatalogResponse fresh = loadCatalogFromDatabase();
+        cache.put(fresh, cacheTtl);
+        return fresh;
     }
 
     private void syncCategoryOptions(
@@ -239,28 +196,16 @@ public class PromptCatalogService implements PromptCatalogPort {
                         HttpStatus.BAD_REQUEST, "Duplicate option key in request: " + normalizedOptKey);
             }
             boolean optActive = optReq.active() == null || optReq.active();
-            PromptCategoryOptionEntity existing = existingByKey.get(normalizedOptKey);
-            if (existing != null) {
-                existing.update(
-                        optReq.label().trim(),
-                        optReq.promptValue().trim(),
-                        optReq.isDefault(),
-                        optReq.sortOrder(),
-                        optActive
-                );
-                optionRepository.save(existing);
-            } else {
-                optionRepository.save(new PromptCategoryOptionEntity(
-                        UUID.randomUUID(),
-                        categoryId,
-                        normalizedOptKey,
-                        optReq.label().trim(),
-                        optReq.promptValue().trim(),
-                        optReq.isDefault(),
-                        optReq.sortOrder(),
-                        optActive
-                ));
-            }
+            saveUpsertedOption(
+                    categoryId,
+                    normalizedOptKey,
+                    existingByKey.get(normalizedOptKey),
+                    optReq.label(),
+                    optReq.promptValue(),
+                    optReq.isDefault(),
+                    optReq.sortOrder(),
+                    optActive
+            );
         }
 
         ImmutableSet<String> seenKeys = ImmutableSet.copyOf(seenKeysBuilder);
@@ -270,6 +215,32 @@ public class PromptCatalogService implements PromptCatalogPort {
                 existing.setActive(false);
                 optionRepository.save(existing);
             }
+        }
+    }
+
+    private void saveUpsertedOption(
+            UUID categoryId,
+            String normalizedOptKey,
+            PromptCategoryOptionEntity existing,
+            String label,
+            String promptValue,
+            boolean isDefault,
+            int sortOrder,
+            boolean active) {
+        if (existing != null) {
+            existing.update(label.trim(), promptValue.trim(), isDefault, sortOrder, active);
+            optionRepository.save(existing);
+        } else {
+            optionRepository.save(new PromptCategoryOptionEntity(
+                    UUID.randomUUID(),
+                    categoryId,
+                    normalizedOptKey,
+                    label.trim(),
+                    promptValue.trim(),
+                    isDefault,
+                    sortOrder,
+                    active
+            ));
         }
     }
 
@@ -283,7 +254,7 @@ public class PromptCatalogService implements PromptCatalogPort {
 
         if (activeCategories.isEmpty()) {
             return new PromptCatalogResponse(
-                    computeVersionHash(ImmutableList.of()),
+                    CatalogVersionHasher.hash(ImmutableList.of()),
                     ImmutableList.of()
             );
         }
@@ -321,7 +292,7 @@ public class PromptCatalogService implements PromptCatalogPort {
                 .collect(ImmutableList.toImmutableList());
 
         return new PromptCatalogResponse(
-                computeVersionHash(categoryDtos),
+                CatalogVersionHasher.hash(categoryDtos),
                 categoryDtos
         );
     }
@@ -331,31 +302,5 @@ public class PromptCatalogService implements PromptCatalogPort {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, fieldName + " is required");
         }
         return rawKey.trim().toLowerCase(Locale.ROOT);
-    }
-
-    static long computeVersionHash(ImmutableList<PromptCategoryDto> categories) {
-        Hasher hasher = Hashing.sha256().newHasher();
-        for (PromptCategoryDto cat : categories) {
-            putLengthPrefixed(hasher, cat.key());
-            putLengthPrefixed(hasher, cat.title());
-            putLengthPrefixed(hasher, cat.selectionMode().name());
-            putLengthPrefixed(hasher, cat.hintLabel());
-            putLengthPrefixed(hasher, cat.promptLabel());
-            hasher.putInt(cat.sortOrder());
-            for (PromptOptionDto opt : cat.options()) {
-                putLengthPrefixed(hasher, opt.id());
-                putLengthPrefixed(hasher, opt.label());
-                putLengthPrefixed(hasher, opt.promptValue());
-                hasher.putBoolean(opt.isDefault());
-                hasher.putInt(opt.sortOrder());
-            }
-            hasher.putByte((byte) 0x1E);
-        }
-        return hasher.hash().asLong();
-    }
-
-    private static void putLengthPrefixed(Hasher hasher, String value) {
-        String safe = value != null ? value : "";
-        hasher.putInt(safe.length()).putUnencodedChars(safe);
     }
 }

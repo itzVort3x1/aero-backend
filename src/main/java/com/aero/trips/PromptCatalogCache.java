@@ -8,9 +8,9 @@ import java.util.Optional;
  */
 public interface PromptCatalogCache {
 
-    Optional<PromptCatalogService.PromptCatalogResponse> get();
+    Optional<PromptCatalogReadPort.PromptCatalogResponse> get();
 
-    void put(PromptCatalogService.PromptCatalogResponse catalog, Duration ttl);
+    void put(PromptCatalogReadPort.PromptCatalogResponse catalog, Duration ttl);
 
     void evict();
 }

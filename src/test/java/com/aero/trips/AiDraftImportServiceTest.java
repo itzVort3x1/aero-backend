@@ -71,11 +71,11 @@ class AiDraftImportServiceTest {
 
     @Test
     void formatsDynamicCategorySelectionsInCatalogOrderIncludingAddedThirdCategory() {
-        PromptCatalogPort catalogPort = mock(PromptCatalogPort.class);
-        when(catalogPort.getActiveCatalog()).thenReturn(new PromptCatalogService.PromptCatalogResponse(
+        PromptCatalogReadPort catalogPort = mock(PromptCatalogReadPort.class);
+        when(catalogPort.getActiveCatalog()).thenReturn(new PromptCatalogReadPort.PromptCatalogResponse(
                 42L,
                 ImmutableList.of(
-                        new PromptCatalogService.PromptCategoryDto(
+                        new PromptCatalogReadPort.PromptCategoryDto(
                                 "interests",
                                 "INTERESTS & VIBES",
                                 PromptSelectionMode.MULTI,
@@ -83,11 +83,11 @@ class AiDraftImportServiceTest {
                                 "Interests",
                                 1,
                                 ImmutableList.of(
-                                        new PromptCatalogService.PromptOptionDto("food", "Food", "Food", true, 1),
-                                        new PromptCatalogService.PromptOptionDto("hidden_cafes", "Hidden Cafes", "Hidden Cafes", false, 5)
+                                        new PromptCatalogReadPort.PromptOptionDto("food", "Food", "Food", true, 1),
+                                        new PromptCatalogReadPort.PromptOptionDto("hidden_cafes", "Hidden Cafes", "Hidden Cafes", false, 5)
                                 )
                         ),
-                        new PromptCatalogService.PromptCategoryDto(
+                        new PromptCatalogReadPort.PromptCategoryDto(
                                 "budget",
                                 "BUDGET",
                                 PromptSelectionMode.SINGLE,
@@ -95,11 +95,11 @@ class AiDraftImportServiceTest {
                                 "Budget",
                                 2,
                                 ImmutableList.of(
-                                        new PromptCatalogService.PromptOptionDto("budget", "Budget $", "budget-friendly", false, 1),
-                                        new PromptCatalogService.PromptOptionDto("moderate", "Moderate $$", "moderate", true, 2)
+                                        new PromptCatalogReadPort.PromptOptionDto("budget", "Budget $", "budget-friendly", false, 1),
+                                        new PromptCatalogReadPort.PromptOptionDto("moderate", "Moderate $$", "moderate", true, 2)
                                 )
                         ),
-                        new PromptCatalogService.PromptCategoryDto(
+                        new PromptCatalogReadPort.PromptCategoryDto(
                                 "pace",
                                 "PACE",
                                 PromptSelectionMode.SINGLE,
@@ -107,8 +107,8 @@ class AiDraftImportServiceTest {
                                 "Pace",
                                 3,
                                 ImmutableList.of(
-                                        new PromptCatalogService.PromptOptionDto("slow", "Relaxed", "slow and unhurried", false, 1),
-                                        new PromptCatalogService.PromptOptionDto("packed", "Packed", "action-packed", false, 2)
+                                        new PromptCatalogReadPort.PromptOptionDto("slow", "Relaxed", "slow and unhurried", false, 1),
+                                        new PromptCatalogReadPort.PromptOptionDto("packed", "Packed", "action-packed", false, 2)
                                 )
                         )
                 )
@@ -118,9 +118,8 @@ class AiDraftImportServiceTest {
                 null, null, null, null, null, null, mapper, catalogPort
         );
 
-        // Intentionally submit selections out of catalog order to confirm server catalog ordering
         ImmutableMap<String, ImmutableList<String>> selections = ImmutableMap.of(
-                "pace", ImmutableList.of("slow"),
+                "pace", ImmutableList.of("slow", "packed"), // SINGLE mode enforces 1st choice via strategy
                 "budget", ImmutableList.of("budget"),
                 "interests", ImmutableList.of("food", "hidden_cafes")
         );
@@ -141,6 +140,7 @@ class AiDraftImportServiceTest {
         assertTrue(idxInterests >= 0, () -> "Missing Interests line in:\n" + prompt.promptText());
         assertTrue(idxBudget > idxInterests, "Budget must appear after Interests according to sort_order");
         assertTrue(idxPace > idxBudget, "Pace must appear after Budget according to sort_order");
+        assertFalse(prompt.promptText().contains("action-packed"), "SINGLE mode must retain only 1 selection");
     }
 
     @Test
@@ -153,11 +153,12 @@ class AiDraftImportServiceTest {
                 "Lisbon",
                 LocalDate.of(2026, 9, 10),
                 LocalDate.of(2026, 9, 14),
-                null,
+                "seafood",
                 null,
                 ImmutableMap.of("pace", ImmutableList.of("slow"))
         ));
 
+        assertTrue(prompt.promptText().contains("Interests: seafood."));
         assertTrue(prompt.promptText().contains("Pace: slow."));
     }
 
