@@ -6,10 +6,15 @@ import jakarta.validation.constraints.Email;
 import jakarta.validation.constraints.NotBlank;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
-import org.springframework.web.bind.annotation.*;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 import java.util.function.Function;
 
@@ -33,7 +38,10 @@ public class AuthController {
         this.userRepository = userRepository;
         this.jwtService = jwtService;
         this.verifiers = verifierList.stream()
-                .collect(ImmutableMap.toImmutableMap(v -> v.provider().toLowerCase(), Function.identity()));
+                .collect(ImmutableMap.toImmutableMap(
+                        v -> v.provider().toLowerCase(Locale.ROOT),
+                        Function.identity()
+                ));
         this.allowDevLogin = allowDevLogin;
     }
 
@@ -45,22 +53,12 @@ public class AuthController {
     public AuthResponse loginWithProvider(
             @PathVariable String provider,
             @Valid @RequestBody OAuthLoginRequest req) {
-        ExternalIdentityVerifier verifier = verifiers.get(provider.toLowerCase());
+        ExternalIdentityVerifier verifier = verifiers.get(provider.toLowerCase(Locale.ROOT));
         if (verifier == null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unsupported auth provider: " + provider);
         }
-        var identity = verifier.verify(req.idToken());
-
-        UserEntity user = userRepository.findByGoogleSub(identity.subject())
-                .orElseGet(() -> userRepository.save(new UserEntity(
-                        UUID.randomUUID(),
-                        identity.email(),
-                        identity.displayName(),
-                        identity.avatarUrl(),
-                        identity.subject()
-                )));
-
-        return new AuthResponse(jwtService.issueToken(user), user.getId(), user.getEmail(), user.getDisplayName());
+        ExternalIdentityVerifier.VerifiedIdentity identity = verifier.verify(req.idToken());
+        return toAuthResponse(findOrRegisterOAuthUser(identity));
     }
 
     /** Convenience alias kept for Android MVP clients. */
@@ -74,7 +72,22 @@ public class AuthController {
         if (!allowDevLogin) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Dev login is disabled");
         }
-        UserEntity user = userRepository.findByEmail(req.email())
+        return toAuthResponse(findOrRegisterDevUser(req));
+    }
+
+    private UserEntity findOrRegisterOAuthUser(ExternalIdentityVerifier.VerifiedIdentity identity) {
+        return userRepository.findByGoogleSub(identity.subject())
+                .orElseGet(() -> userRepository.save(new UserEntity(
+                        UUID.randomUUID(),
+                        identity.email(),
+                        identity.displayName(),
+                        identity.avatarUrl(),
+                        identity.subject()
+                )));
+    }
+
+    private UserEntity findOrRegisterDevUser(DevLoginRequest req) {
+        return userRepository.findByEmail(req.email())
                 .orElseGet(() -> userRepository.save(new UserEntity(
                         UUID.randomUUID(),
                         req.email(),
@@ -82,6 +95,14 @@ public class AuthController {
                         null,
                         null
                 )));
-        return new AuthResponse(jwtService.issueToken(user), user.getId(), user.getEmail(), user.getDisplayName());
+    }
+
+    private AuthResponse toAuthResponse(UserEntity user) {
+        return new AuthResponse(
+                jwtService.issueToken(user),
+                user.getId(),
+                user.getEmail(),
+                user.getDisplayName()
+        );
     }
 }

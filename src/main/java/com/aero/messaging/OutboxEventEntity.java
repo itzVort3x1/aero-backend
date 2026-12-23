@@ -12,6 +12,11 @@ import java.util.UUID;
 @Table(name = "outbox_events")
 public class OutboxEventEntity {
 
+    public static final String STATUS_PENDING = "PENDING";
+    public static final String STATUS_SENT = "SENT";
+    public static final String STATUS_FAILED = "FAILED";
+    private static final int MAX_ATTEMPTS = 5;
+
     @Id
     private UUID id;
 
@@ -25,7 +30,7 @@ public class OutboxEventEntity {
     private String payload;
 
     @Column(nullable = false)
-    private String status = "PENDING";
+    private String status = STATUS_PENDING;
 
     @Column(nullable = false)
     private int attempts = 0;
@@ -53,14 +58,14 @@ public class OutboxEventEntity {
     public int getAttempts() { return attempts; }
 
     public void markSent() {
-        this.status = "SENT";
+        this.status = STATUS_SENT;
         this.sentAt = Instant.now();
     }
 
     public void markAttemptFailed() {
         this.attempts++;
-        if (this.attempts >= 5) {
-            this.status = "FAILED";
+        if (this.attempts >= MAX_ATTEMPTS) {
+            this.status = STATUS_FAILED;
         }
     }
 }

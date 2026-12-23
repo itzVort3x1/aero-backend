@@ -21,6 +21,10 @@ import java.util.concurrent.CopyOnWriteArrayList;
 @Service
 public class PresenceService {
 
+    private static final String DEFAULT_VIEWER_NAME = "Traveler";
+    private static final String DEFAULT_SCREEN = "timeline";
+    private static final String SSE_EVENT_NAME = "presence";
+
     private final PresenceStore presenceStore;
     private final UserRepository userRepository;
     private final TripAccessService accessService;
@@ -45,8 +49,8 @@ public class PresenceService {
         accessService.requireRole(tripId, userId, TripRole.VIEWER);
         String name = userRepository.findById(userId)
                 .map(UserEntity::getDisplayName)
-                .orElse("Traveler");
-        String screen = (activeScreen == null || activeScreen.isBlank()) ? "timeline" : activeScreen;
+                .orElse(DEFAULT_VIEWER_NAME);
+        String screen = (activeScreen == null || activeScreen.isBlank()) ? DEFAULT_SCREEN : activeScreen;
 
         ImmutableList<OnlineViewer> active = presenceStore.recordHeartbeat(tripId, userId, name, screen, ttlSeconds);
         broadcast(tripId, active);
@@ -65,30 +69,51 @@ public class PresenceService {
     public SseEmitter subscribe(UUID tripId, UUID userId) {
         accessService.requireRole(tripId, userId, TripRole.VIEWER);
         SseEmitter emitter = new SseEmitter(0L);
-        var list = emitters.computeIfAbsent(tripId, k -> new CopyOnWriteArrayList<>());
-        list.add(emitter);
-
-        emitter.onCompletion(() -> list.remove(emitter));
-        emitter.onTimeout(() -> list.remove(emitter));
-        emitter.onError(e -> list.remove(emitter));
-
-        try {
-            emitter.send(SseEmitter.event().name("presence").data(getActiveViewers(tripId)));
-        } catch (IOException ignored) {
-            list.remove(emitter);
-        }
+        CopyOnWriteArrayList<SseEmitter> tripEmitters =
+                emitters.computeIfAbsent(tripId, ignored -> new CopyOnWriteArrayList<>());
+        tripEmitters.add(emitter);
+        registerLifecycleCallbacks(tripId, emitter);
+        sendPresenceSnapshot(tripId, emitter, getActiveViewers(tripId));
         return emitter;
     }
 
+    int activeSubscriberCount(UUID tripId) {
+        CopyOnWriteArrayList<SseEmitter> list = emitters.get(tripId);
+        return list != null ? list.size() : 0;
+    }
+
+    private void registerLifecycleCallbacks(UUID tripId, SseEmitter emitter) {
+        Runnable cleanup = () -> removeEmitter(tripId, emitter);
+        emitter.onCompletion(cleanup);
+        emitter.onTimeout(cleanup);
+        emitter.onError(ex -> cleanup.run());
+    }
+
     private void broadcast(UUID tripId, ImmutableList<OnlineViewer> viewers) {
-        var list = emitters.get(tripId);
-        if (list == null || list.isEmpty()) return;
-        for (SseEmitter emitter : list) {
-            try {
-                emitter.send(SseEmitter.event().name("presence").data(viewers));
-            } catch (IOException e) {
-                list.remove(emitter);
-            }
+        CopyOnWriteArrayList<SseEmitter> tripEmitters = emitters.get(tripId);
+        if (tripEmitters == null || tripEmitters.isEmpty()) {
+            return;
         }
+        for (SseEmitter emitter : tripEmitters) {
+            sendPresenceSnapshot(tripId, emitter, viewers);
+        }
+    }
+
+    private void sendPresenceSnapshot(
+            UUID tripId,
+            SseEmitter emitter,
+            ImmutableList<OnlineViewer> viewers) {
+        try {
+            emitter.send(SseEmitter.event().name(SSE_EVENT_NAME).data(viewers));
+        } catch (IOException ex) {
+            removeEmitter(tripId, emitter);
+        }
+    }
+
+    private void removeEmitter(UUID tripId, SseEmitter emitter) {
+        emitters.computeIfPresent(tripId, (ignored, list) -> {
+            list.remove(emitter);
+            return list.isEmpty() ? null : list;
+        });
     }
 }

@@ -17,6 +17,8 @@ import java.util.UUID;
 @RestController
 public class ShareController {
 
+    private static final long MAX_SHARE_VALIDITY_HOURS = 24L * 90;
+
     private final TripAccessService accessService;
     private final TripMemberRepository memberRepository;
     private final UserRepository userRepository;
@@ -61,7 +63,7 @@ public class ShareController {
             @PathVariable UUID tripId,
             @Valid @RequestBody ShareLinkRequest req) {
         accessService.requireRole(tripId, userId, TripRole.OWNER);
-        long hours = Math.max(1, Math.min(req.validForHours(), 24 * 90));
+        long hours = Math.clamp(req.validForHours(), 1, MAX_SHARE_VALIDITY_HOURS);
         Instant exp = Instant.now().plusSeconds(hours * 3600);
         String token = shareTokenService.sign(tripId, req.role(), exp.getEpochSecond());
         return new ShareLinkResponse(token, "/api/shared/" + token, exp);

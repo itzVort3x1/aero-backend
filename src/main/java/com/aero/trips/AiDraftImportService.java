@@ -8,30 +8,24 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import jakarta.transaction.Transactional;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
 
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.ZoneOffset;
 import java.util.UUID;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * Supports "Bring Your Own AI" (Claude / ChatGPT on the user's phone):
- * 1) Builds a structured prefill prompt + deep-link URLs for Claude and ChatGPT ($0 LLM API cost).
- * 2) Parses copied/shared responses (stripping prose & markdown fences) into an editable Trip.
+ * 1) Delegates structured prompt + deep-link construction to {@link ByoPromptBuilder} ($0 LLM cost).
+ * 2) Extracts and persists shared JSON itineraries into editable Trips, Days, and Stops.
  */
 @Service
 public class AiDraftImportService {
-
-    private static final Pattern JSON_FENCE_PATTERN =
-            Pattern.compile("```(?:json)?\\s*(\\{.*\\})\\s*```", Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
 
     private final TripRepository tripRepository;
     private final TripDayRepository dayRepository;
@@ -40,7 +34,9 @@ public class AiDraftImportService {
     private final TripSyncService tripSyncService;
     private final EventBus eventBus;
     private final ObjectMapper objectMapper;
+    private final ByoPromptBuilder promptBuilder;
 
+    @Autowired
     public AiDraftImportService(
             TripRepository tripRepository,
             TripDayRepository dayRepository,
@@ -48,7 +44,8 @@ public class AiDraftImportService {
             TripAccessService accessService,
             TripSyncService tripSyncService,
             EventBus eventBus,
-            ObjectMapper objectMapper) {
+            ObjectMapper objectMapper,
+            ByoPromptBuilder promptBuilder) {
         this.tripRepository = tripRepository;
         this.dayRepository = dayRepository;
         this.stopRepository = stopRepository;
@@ -56,6 +53,48 @@ public class AiDraftImportService {
         this.tripSyncService = tripSyncService;
         this.eventBus = eventBus;
         this.objectMapper = objectMapper;
+        this.promptBuilder = promptBuilder;
+    }
+
+    AiDraftImportService(
+            TripRepository tripRepository,
+            TripDayRepository dayRepository,
+            StopRepository stopRepository,
+            TripAccessService accessService,
+            TripSyncService tripSyncService,
+            EventBus eventBus,
+            ObjectMapper objectMapper,
+            PromptCatalogReadPort catalogReadPort) {
+        this(
+                tripRepository,
+                dayRepository,
+                stopRepository,
+                accessService,
+                tripSyncService,
+                eventBus,
+                objectMapper,
+                new ByoPromptBuilder(catalogReadPort)
+        );
+    }
+
+    AiDraftImportService(
+            TripRepository tripRepository,
+            TripDayRepository dayRepository,
+            StopRepository stopRepository,
+            TripAccessService accessService,
+            TripSyncService tripSyncService,
+            EventBus eventBus,
+            ObjectMapper objectMapper) {
+        this(
+                tripRepository,
+                dayRepository,
+                stopRepository,
+                accessService,
+                tripSyncService,
+                eventBus,
+                objectMapper,
+                new ByoPromptBuilder(null)
+        );
     }
 
     public record PromptBuilderRequest(
@@ -63,8 +102,18 @@ public class AiDraftImportService {
             LocalDate startDate,
             LocalDate endDate,
             String interests,
-            String budget
-    ) {}
+            String budget,
+            ImmutableMap<String, ImmutableList<String>> categorySelections
+    ) {
+        public PromptBuilderRequest(
+                String destination,
+                LocalDate startDate,
+                LocalDate endDate,
+                String interests,
+                String budget) {
+            this(destination, startDate, endDate, interests, budget, null);
+        }
+    }
 
     public record PromptBuilderResponse(
             String promptText,
@@ -99,47 +148,7 @@ public class AiDraftImportService {
     ) {}
 
     public PromptBuilderResponse buildPrompt(PromptBuilderRequest req) {
-        String prompt = """
-                Plan a trip to %s from %s to %s.
-                Interests: %s. Budget: %s.
-                Group stops logically by neighborhood to minimize transit time.
-                Return ONLY a valid JSON object inside a ```json code block matching this exact schema:
-                {
-                  "title": "string",
-                  "destination": "%s",
-                  "startDate": "%s",
-                  "endDate": "%s",
-                  "days": [
-                    {
-                      "dayNumber": 1,
-                      "label": "Neighborhood or theme",
-                      "stops": [
-                        {
-                          "stopType": "ACTIVITY|FOOD|HOTEL|TRANSIT",
-                          "title": "Place name",
-                          "notes": "Short practical tip",
-                          "startTime": "09:30",
-                          "endTime": "11:00",
-                          "latitude": 35.0169,
-                          "longitude": 135.6713
-                        }
-                      ]
-                    }
-                  ]
-                }
-                """.formatted(
-                req.destination(), req.startDate(), req.endDate(),
-                req.interests() != null ? req.interests() : "highlights, local food",
-                req.budget() != null ? req.budget() : "moderate",
-                req.destination(), req.startDate(), req.endDate()
-        ).strip();
-
-        String encoded = URLEncoder.encode(prompt, StandardCharsets.UTF_8);
-        return new PromptBuilderResponse(
-                prompt,
-                "https://claude.ai/new?q=" + encoded,
-                "https://chatgpt.com/?q=" + encoded
-        );
+        return promptBuilder.build(req);
     }
 
     @Transactional
@@ -167,9 +176,19 @@ public class AiDraftImportService {
         ImmutableList<DraftDayPayload> days = draft.days() != null
                 ? ImmutableList.copyOf(draft.days())
                 : ImmutableList.of();
+        persistDaysAndStops(tripId, draft.startDate(), days);
 
+        eventBus.publish(EventEnvelope.of(
+                "trip.imported",
+                tripId.toString(),
+                ImmutableMap.of("tripId", tripId, "ownerId", userId, "title", trip.getTitle())
+        ));
+        return tripSyncService.getTripDetail(tripId, TripRole.OWNER);
+    }
+
+    private void persistDaysAndStops(UUID tripId, LocalDate tripStart, ImmutableList<DraftDayPayload> days) {
         for (DraftDayPayload dayPayload : days) {
-            LocalDate dayDate = draft.startDate().plusDays(Math.max(0, dayPayload.dayNumber() - 1L));
+            LocalDate dayDate = tripStart.plusDays(Math.max(0, dayPayload.dayNumber() - 1L));
             TripDayEntity day = dayRepository.save(new TripDayEntity(
                     UUID.randomUUID(),
                     tripId,
@@ -181,55 +200,41 @@ public class AiDraftImportService {
             ImmutableList<DraftStopPayload> stops = dayPayload.stops() != null
                     ? ImmutableList.copyOf(dayPayload.stops())
                     : ImmutableList.of();
-
-            int order = 0;
-            for (DraftStopPayload s : stops) {
-                StopEntity stop = new StopEntity(
-                        UUID.randomUUID(),
-                        tripId,
-                        day.getId(),
-                        s.stopType() != null ? s.stopType().toUpperCase() : "ACTIVITY",
-                        s.title() != null ? s.title() : "Untitled Stop",
-                        order++
-                );
-                stop.updateDetails(
-                        stop.getStopType(),
-                        stop.getTitle(),
-                        s.notes(),
-                        parseDayTime(dayDate, s.startTime()),
-                        parseDayTime(dayDate, s.endTime()),
-                        s.latitude(),
-                        s.longitude(),
-                        null,
-                        stop.getSortOrder()
-                );
-                stopRepository.save(stop);
+            for (int order = 0; order < stops.size(); order++) {
+                persistStop(tripId, day.getId(), dayDate, stops.get(order), order);
             }
         }
-
-        eventBus.publish(EventEnvelope.of(
-                "trip.imported",
-                tripId.toString(),
-                ImmutableMap.of("tripId", tripId, "ownerId", userId, "title", trip.getTitle())
-        ));
-        return tripSyncService.getTripDetail(tripId, TripRole.OWNER);
     }
 
+    private void persistStop(
+            UUID tripId,
+            UUID dayId,
+            LocalDate dayDate,
+            DraftStopPayload payload,
+            int sortOrder) {
+        String stopType = payload.stopType() != null ? payload.stopType().toUpperCase() : "ACTIVITY";
+        String title = payload.title() != null ? payload.title() : "Untitled Stop";
+        StopEntity stop = new StopEntity(UUID.randomUUID(), tripId, dayId, stopType, title, sortOrder);
+        stop.updateDetails(
+                stopType,
+                title,
+                payload.notes(),
+                parseDayTime(dayDate, payload.startTime()),
+                parseDayTime(dayDate, payload.endTime()),
+                payload.latitude(),
+                payload.longitude(),
+                null,
+                sortOrder
+        );
+        stopRepository.save(stop);
+    }
+
+    /** Linear-time extraction of the outermost JSON object from fenced or prose-wrapped AI text. */
     DraftTripPayload extractDraftJson(String rawText) {
         if (rawText == null || rawText.isBlank()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Empty AI output");
         }
-        String candidate = rawText.trim();
-        Matcher matcher = JSON_FENCE_PATTERN.matcher(candidate);
-        if (matcher.find()) {
-            candidate = matcher.group(1);
-        } else {
-            int firstBrace = candidate.indexOf('{');
-            int lastBrace = candidate.lastIndexOf('}');
-            if (firstBrace >= 0 && lastBrace > firstBrace) {
-                candidate = candidate.substring(firstBrace, lastBrace + 1);
-            }
-        }
+        String candidate = sliceJsonCandidate(rawText.trim());
         try {
             return objectMapper.readValue(candidate, DraftTripPayload.class);
         } catch (Exception e) {
@@ -238,6 +243,28 @@ public class AiDraftImportService {
                     "Could not parse AI itinerary JSON. Make sure you copied the full JSON block."
             );
         }
+    }
+
+    private static String sliceJsonCandidate(String text) {
+        int fenceStart = text.indexOf("```");
+        if (fenceStart >= 0) {
+            int lineEnd = text.indexOf('\n', fenceStart);
+            int fenceClose = lineEnd >= 0 ? text.indexOf("```", lineEnd + 1) : -1;
+            if (fenceClose > fenceStart) {
+                String fenced = text.substring(lineEnd + 1, fenceClose).trim();
+                int objStart = fenced.indexOf('{');
+                int objEnd = fenced.lastIndexOf('}');
+                if (objStart >= 0 && objEnd > objStart) {
+                    return fenced.substring(objStart, objEnd + 1);
+                }
+            }
+        }
+        int firstBrace = text.indexOf('{');
+        int lastBrace = text.lastIndexOf('}');
+        if (firstBrace >= 0 && lastBrace > firstBrace) {
+            return text.substring(firstBrace, lastBrace + 1);
+        }
+        return text;
     }
 
     private Instant parseDayTime(LocalDate date, String hhmm) {

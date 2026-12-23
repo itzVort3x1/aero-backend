@@ -17,24 +17,31 @@ import java.util.concurrent.ConcurrentHashMap;
 public class InMemoryPresenceStore implements PresenceStore {
 
     private record Entry(PresenceService.OnlineViewer viewer, Instant expiresAt) {}
+
     private final Map<UUID, Map<UUID, Entry>> store = new ConcurrentHashMap<>();
 
     @Override
     public ImmutableList<PresenceService.OnlineViewer> recordHeartbeat(
             UUID tripId, UUID userId, String displayName, String activeScreen, long ttlSeconds) {
-        Instant exp = Instant.now().plusSeconds(ttlSeconds);
-        store.computeIfAbsent(tripId, k -> new ConcurrentHashMap<>())
-                .put(userId, new Entry(new PresenceService.OnlineViewer(userId, displayName, activeScreen), exp));
+        Instant expiresAt = Instant.now().plusSeconds(ttlSeconds);
+        store.computeIfAbsent(tripId, ignored -> new ConcurrentHashMap<>())
+                .put(userId, new Entry(new PresenceService.OnlineViewer(userId, displayName, activeScreen), expiresAt));
         return listActive(tripId, ttlSeconds);
     }
 
     @Override
     public ImmutableList<PresenceService.OnlineViewer> listActive(UUID tripId, long ttlSeconds) {
-        var map = store.get(tripId);
-        if (map == null) return ImmutableList.of();
+        Map<UUID, Entry> tripViewers = store.get(tripId);
+        if (tripViewers == null) {
+            return ImmutableList.of();
+        }
         Instant now = Instant.now();
-        map.entrySet().removeIf(e -> e.getValue().expiresAt().isBefore(now));
-        return map.values().stream()
+        tripViewers.entrySet().removeIf(entry -> entry.getValue().expiresAt().isBefore(now));
+        if (tripViewers.isEmpty()) {
+            store.remove(tripId, tripViewers);
+            return ImmutableList.of();
+        }
+        return tripViewers.values().stream()
                 .map(Entry::viewer)
                 .collect(ImmutableList.toImmutableList());
     }

@@ -12,6 +12,9 @@ import org.springframework.stereotype.Component;
 @ConditionalOnProperty(name = "app.messaging.broker", havingValue = "kafka")
 public class KafkaTransport implements BrokerTransport {
 
+    private static final String TOPIC_PREFIX = "aero.";
+    private static final String DEFAULT_DOMAIN = "events";
+
     private final KafkaTemplate<String, String> kafkaTemplate;
 
     public KafkaTransport(KafkaTemplate<String, String> kafkaTemplate) {
@@ -20,7 +23,15 @@ public class KafkaTransport implements BrokerTransport {
 
     @Override
     public void send(String eventType, String partitionKey, String envelopeJson) {
-        String topic = "aero." + eventType.split("\\.")[0];
-        kafkaTemplate.send(topic, partitionKey, envelopeJson);
+        kafkaTemplate.send(resolveTopic(eventType), partitionKey, envelopeJson);
+    }
+
+    static String resolveTopic(String eventType) {
+        if (eventType == null || eventType.isBlank()) {
+            return TOPIC_PREFIX + DEFAULT_DOMAIN;
+        }
+        int dotIndex = eventType.indexOf('.');
+        String domain = dotIndex > 0 ? eventType.substring(0, dotIndex) : eventType.trim();
+        return TOPIC_PREFIX + (domain.isEmpty() ? DEFAULT_DOMAIN : domain);
     }
 }

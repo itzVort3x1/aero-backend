@@ -7,6 +7,9 @@ import org.springframework.web.server.ResponseStatusException;
 
 import java.util.UUID;
 
+/**
+ * Applies offline stop create/update mutations while verifying trip ownership.
+ */
 @Component
 public class UpsertStopSyncHandler implements SyncMutationHandler {
 
@@ -27,33 +30,34 @@ public class UpsertStopSyncHandler implements SyncMutationHandler {
     }
 
     @Override
-    public void apply(UUID tripId, UUID userId, TripSyncService.OutboxMutation m) {
-        StopEntity stop = stopRepository.findById(m.stopId())
+    public void apply(UUID tripId, UUID userId, TripSyncService.OutboxMutation mutation) {
+        if (mutation.stopId() == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "stopId is required for UPSERT_STOP");
+        }
+        StopEntity stop = stopRepository.findById(mutation.stopId())
                 .map(existing -> {
-                    if (!existing.getTripId().equals(tripId)) {
-                        throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Stop belongs to another trip");
-                    }
+                    StopSyncSupport.assertStopBelongsToTrip(existing, tripId);
                     return existing;
                 })
                 .orElseGet(() -> new StopEntity(
-                        m.stopId(),
+                        mutation.stopId(),
                         tripId,
-                        m.dayId(),
-                        m.stopType() != null ? m.stopType() : "ACTIVITY",
-                        m.title(),
-                        m.sortOrder() != null ? m.sortOrder() : 0
+                        mutation.dayId(),
+                        mutation.stopType() != null ? mutation.stopType() : "ACTIVITY",
+                        mutation.title(),
+                        mutation.sortOrder() != null ? mutation.sortOrder() : 0
                 ));
 
         stop.updateDetails(
-                m.stopType() != null ? m.stopType() : stop.getStopType(),
-                m.title() != null ? m.title() : stop.getTitle(),
-                m.notes(),
-                m.startTime(),
-                m.endTime(),
-                m.latitude(),
-                m.longitude(),
-                m.confirmationCode(),
-                m.sortOrder() != null ? m.sortOrder() : stop.getSortOrder()
+                mutation.stopType() != null ? mutation.stopType() : stop.getStopType(),
+                mutation.title() != null ? mutation.title() : stop.getTitle(),
+                mutation.notes(),
+                mutation.startTime(),
+                mutation.endTime(),
+                mutation.latitude(),
+                mutation.longitude(),
+                mutation.confirmationCode(),
+                mutation.sortOrder() != null ? mutation.sortOrder() : stop.getSortOrder()
         );
         stopRepository.save(stop);
     }
