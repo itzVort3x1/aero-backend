@@ -14,10 +14,19 @@ import org.springframework.web.server.ResponseStatusException;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Locale;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
+/**
+ * Issues pre-signed Cloudflare R2 upload/download URLs and enforces viewer GPS privacy masking.
+ */
 @Service
 public class MediaService {
+
+    private static final String DEFAULT_EXTENSION = "jpg";
+    private static final String DEFAULT_CONTENT_TYPE = "image/jpeg";
+    private static final Pattern SAFE_EXTENSION_PATTERN = Pattern.compile("^[a-zA-Z0-9]{1,8}$");
 
     private final PhotoRepository photoRepository;
     private final TripAccessService accessService;
@@ -53,9 +62,11 @@ public class MediaService {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Media storage is not configured");
         }
         UUID photoId = UUID.randomUUID();
-        String ext = (req.extension() != null && !req.extension().isBlank()) ? req.extension() : "jpg";
-        String key = "trips/" + tripId + "/photos/" + photoId + "." + ext;
-        String contentType = req.contentType() != null ? req.contentType() : "image/jpeg";
+        String safeExt = sanitizeExtension(req.extension());
+        String key = "trips/" + tripId + "/photos/" + photoId + "." + safeExt;
+        String contentType = (req.contentType() != null && !req.contentType().isBlank())
+                ? req.contentType().trim()
+                : DEFAULT_CONTENT_TYPE;
 
         photoRepository.save(new PhotoEntity(photoId, tripId, req.stopId(), userId, key));
         String uploadUrl = storage.presignUpload(key, contentType, Duration.ofMinutes(putMinutes));
@@ -88,16 +99,33 @@ public class MediaService {
         boolean hideGps = !role.allows(TripRole.COMMENTER);
 
         return photoRepository.findAllByTripIdOrderByTakenAtAscCreatedAtAsc(tripId).stream()
-                .map(p -> new PhotoViewDto(
-                        p.getId(),
-                        p.getStopId(),
-                        p.getCaption(),
-                        p.getTakenAt(),
-                        hideGps ? null : p.getLatitude(),
-                        hideGps ? null : p.getLongitude(),
-                        storage.presignDownload(p.getR2ObjectKey(), Duration.ofMinutes(getMinutes)),
-                        p.getStatus()
-                ))
+                .map(photo -> toPhotoViewDto(photo, hideGps))
                 .collect(ImmutableList.toImmutableList());
+    }
+
+    private PhotoViewDto toPhotoViewDto(PhotoEntity photo, boolean hideGps) {
+        return new PhotoViewDto(
+                photo.getId(),
+                photo.getStopId(),
+                photo.getCaption(),
+                photo.getTakenAt(),
+                hideGps ? null : photo.getLatitude(),
+                hideGps ? null : photo.getLongitude(),
+                storage.presignDownload(photo.getR2ObjectKey(), Duration.ofMinutes(getMinutes)),
+                photo.getStatus()
+        );
+    }
+
+    static String sanitizeExtension(String rawExtension) {
+        if (rawExtension == null || rawExtension.isBlank()) {
+            return DEFAULT_EXTENSION;
+        }
+        String trimmed = rawExtension.trim();
+        if (trimmed.startsWith(".")) {
+            trimmed = trimmed.substring(1);
+        }
+        return SAFE_EXTENSION_PATTERN.matcher(trimmed).matches()
+                ? trimmed.toLowerCase(Locale.ROOT)
+                : DEFAULT_EXTENSION;
     }
 }

@@ -176,9 +176,19 @@ public class AiDraftImportService {
         ImmutableList<DraftDayPayload> days = draft.days() != null
                 ? ImmutableList.copyOf(draft.days())
                 : ImmutableList.of();
+        persistDaysAndStops(tripId, draft.startDate(), days);
 
+        eventBus.publish(EventEnvelope.of(
+                "trip.imported",
+                tripId.toString(),
+                ImmutableMap.of("tripId", tripId, "ownerId", userId, "title", trip.getTitle())
+        ));
+        return tripSyncService.getTripDetail(tripId, TripRole.OWNER);
+    }
+
+    private void persistDaysAndStops(UUID tripId, LocalDate tripStart, ImmutableList<DraftDayPayload> days) {
         for (DraftDayPayload dayPayload : days) {
-            LocalDate dayDate = draft.startDate().plusDays(Math.max(0, dayPayload.dayNumber() - 1L));
+            LocalDate dayDate = tripStart.plusDays(Math.max(0, dayPayload.dayNumber() - 1L));
             TripDayEntity day = dayRepository.save(new TripDayEntity(
                     UUID.randomUUID(),
                     tripId,
@@ -190,38 +200,33 @@ public class AiDraftImportService {
             ImmutableList<DraftStopPayload> stops = dayPayload.stops() != null
                     ? ImmutableList.copyOf(dayPayload.stops())
                     : ImmutableList.of();
-
-            int order = 0;
-            for (DraftStopPayload s : stops) {
-                StopEntity stop = new StopEntity(
-                        UUID.randomUUID(),
-                        tripId,
-                        day.getId(),
-                        s.stopType() != null ? s.stopType().toUpperCase() : "ACTIVITY",
-                        s.title() != null ? s.title() : "Untitled Stop",
-                        order++
-                );
-                stop.updateDetails(
-                        stop.getStopType(),
-                        stop.getTitle(),
-                        s.notes(),
-                        parseDayTime(dayDate, s.startTime()),
-                        parseDayTime(dayDate, s.endTime()),
-                        s.latitude(),
-                        s.longitude(),
-                        null,
-                        stop.getSortOrder()
-                );
-                stopRepository.save(stop);
+            for (int order = 0; order < stops.size(); order++) {
+                persistStop(tripId, day.getId(), dayDate, stops.get(order), order);
             }
         }
+    }
 
-        eventBus.publish(EventEnvelope.of(
-                "trip.imported",
-                tripId.toString(),
-                ImmutableMap.of("tripId", tripId, "ownerId", userId, "title", trip.getTitle())
-        ));
-        return tripSyncService.getTripDetail(tripId, TripRole.OWNER);
+    private void persistStop(
+            UUID tripId,
+            UUID dayId,
+            LocalDate dayDate,
+            DraftStopPayload payload,
+            int sortOrder) {
+        String stopType = payload.stopType() != null ? payload.stopType().toUpperCase() : "ACTIVITY";
+        String title = payload.title() != null ? payload.title() : "Untitled Stop";
+        StopEntity stop = new StopEntity(UUID.randomUUID(), tripId, dayId, stopType, title, sortOrder);
+        stop.updateDetails(
+                stopType,
+                title,
+                payload.notes(),
+                parseDayTime(dayDate, payload.startTime()),
+                parseDayTime(dayDate, payload.endTime()),
+                payload.latitude(),
+                payload.longitude(),
+                null,
+                sortOrder
+        );
+        stopRepository.save(stop);
     }
 
     /** Linear-time extraction of the outermost JSON object from fenced or prose-wrapped AI text. */

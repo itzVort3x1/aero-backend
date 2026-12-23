@@ -12,6 +12,9 @@ import java.util.UUID;
 @Table(name = "photos")
 public class PhotoEntity {
 
+    public static final String STATUS_PENDING_UPLOAD = "PENDING_UPLOAD";
+    public static final String STATUS_READY = "READY";
+
     @Id
     private UUID id;
 
@@ -42,7 +45,7 @@ public class PhotoEntity {
     private boolean gpsStripped;
 
     @Column(nullable = false)
-    private String status = "PENDING_UPLOAD";
+    private String status = STATUS_PENDING_UPLOAD;
 
     @Column(name = "created_at", nullable = false)
     private Instant createdAt = Instant.now();
@@ -74,6 +77,6 @@ public class PhotoEntity {
         this.takenAt = takenAt;
         this.latitude = latitude;
         this.longitude = longitude;
-        this.status = "READY";
+        this.status = STATUS_READY;
     }
 }

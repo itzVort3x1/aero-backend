@@ -143,20 +143,10 @@ public class TripSyncService {
         int applied = 0;
 
         if (req.mutations() != null) {
-            for (OutboxMutation m : req.mutations()) {
-                if (idempotencyRepository.existsById(m.clientMutationId())) {
-                    continue;
+            for (OutboxMutation mutation : req.mutations()) {
+                if (applyIdempotentMutation(tripId, userId, callerRole, mutation)) {
+                    applied++;
                 }
-                SyncMutationHandler handler = m.op() != null ? mutationHandlers.get(m.op().toUpperCase()) : null;
-                if (handler == null) {
-                    throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unsupported sync operation: " + m.op());
-                }
-                if (!callerRole.allows(handler.requiredRole())) {
-                    throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Insufficient role for operation: " + m.op());
-                }
-                handler.apply(tripId, userId, m);
-                idempotencyRepository.save(new SyncIdempotencyEntity(m.clientMutationId(), tripId, userId));
-                applied++;
             }
         }
 
@@ -174,6 +164,31 @@ public class TripSyncService {
                 .collect(ImmutableList.toImmutableList());
 
         return new SyncBatchResponse(Instant.now(), applied, updated);
+    }
+
+    private boolean applyIdempotentMutation(
+            UUID tripId,
+            UUID userId,
+            TripRole callerRole,
+            OutboxMutation mutation) {
+        if (mutation == null || mutation.clientMutationId() == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "clientMutationId is required");
+        }
+        if (idempotencyRepository.existsById(mutation.clientMutationId())) {
+            return false;
+        }
+        SyncMutationHandler handler = mutation.op() != null
+                ? mutationHandlers.get(mutation.op().toUpperCase())
+                : null;
+        if (handler == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unsupported sync operation: " + mutation.op());
+        }
+        if (!callerRole.allows(handler.requiredRole())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Insufficient role for operation: " + mutation.op());
+        }
+        handler.apply(tripId, userId, mutation);
+        idempotencyRepository.save(new SyncIdempotencyEntity(mutation.clientMutationId(), tripId, userId));
+        return true;
     }
 
     private StopDto toDto(StopEntity s, TripRole role) {

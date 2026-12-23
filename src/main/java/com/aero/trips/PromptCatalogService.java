@@ -88,36 +88,42 @@ public class PromptCatalogService implements PromptCatalogPort {
         boolean categoryActive = req.active() == null || req.active();
 
         transactionOperations.executeWithoutResult(status -> {
-            PromptCategoryEntity category = categoryRepository.findByCategoryKey(normalizedKey)
-                    .map(existing -> {
-                        existing.update(
-                                req.title().trim(),
-                                req.selectionMode(),
-                                req.hintLabel().trim(),
-                                req.promptLabel().trim(),
-                                req.sortOrder(),
-                                categoryActive
-                        );
-                        return existing;
-                    })
-                    .orElseGet(() -> new PromptCategoryEntity(
-                            UUID.randomUUID(),
-                            normalizedKey,
-                            req.title().trim(),
-                            req.selectionMode(),
-                            req.hintLabel().trim(),
-                            req.promptLabel().trim(),
-                            req.sortOrder(),
-                            categoryActive
-                    ));
+            PromptCategoryEntity category = findOrPrepareCategory(normalizedKey, req, categoryActive);
             categoryRepository.save(category);
-
             if (req.options() != null) {
                 syncCategoryOptions(category.getId(), req.options());
             }
         });
 
         return refreshCache();
+    }
+
+    private PromptCategoryEntity findOrPrepareCategory(
+            String normalizedKey,
+            UpsertCategoryRequest req,
+            boolean active) {
+        return categoryRepository.findByCategoryKey(normalizedKey)
+                .map(existing -> {
+                    existing.update(
+                            req.title().trim(),
+                            req.selectionMode(),
+                            req.hintLabel().trim(),
+                            req.promptLabel().trim(),
+                            req.sortOrder(),
+                            active
+                    );
+                    return existing;
+                })
+                .orElseGet(() -> new PromptCategoryEntity(
+                        UUID.randomUUID(),
+                        normalizedKey,
+                        req.title().trim(),
+                        req.selectionMode(),
+                        req.hintLabel().trim(),
+                        req.promptLabel().trim(),
+                        req.sortOrder(),
+                        active
+                ));
     }
 
     @Override

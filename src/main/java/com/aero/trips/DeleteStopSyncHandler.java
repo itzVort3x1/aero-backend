@@ -1,12 +1,13 @@
 package com.aero.trips;
 
 import com.aero.sharing.TripRole;
-import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
-import org.springframework.web.server.ResponseStatusException;
 
 import java.util.UUID;
 
+/**
+ * Applies offline stop deletion mutations idempotently while verifying trip ownership.
+ */
 @Component
 public class DeleteStopSyncHandler implements SyncMutationHandler {
 
@@ -27,11 +28,12 @@ public class DeleteStopSyncHandler implements SyncMutationHandler {
     }
 
     @Override
-    public void apply(UUID tripId, UUID userId, TripSyncService.OutboxMutation m) {
-        stopRepository.findById(m.stopId()).ifPresent(stop -> {
-            if (!stop.getTripId().equals(tripId)) {
-                throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Stop belongs to another trip");
-            }
+    public void apply(UUID tripId, UUID userId, TripSyncService.OutboxMutation mutation) {
+        if (mutation.stopId() == null) {
+            return;
+        }
+        stopRepository.findById(mutation.stopId()).ifPresent(stop -> {
+            StopSyncSupport.assertStopBelongsToTrip(stop, tripId);
             stopRepository.delete(stop);
         });
     }

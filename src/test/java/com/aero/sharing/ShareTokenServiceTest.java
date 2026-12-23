@@ -41,4 +41,11 @@ class ShareTokenServiceTest {
 
         assertThrows(IllegalArgumentException.class, () -> service.verify(token));
     }
+
+    @Test
+    void rejectsBlankAndMalformedTokens() {
+        assertThrows(IllegalArgumentException.class, () -> service.verify(null));
+        assertThrows(IllegalArgumentException.class, () -> service.verify("   "));
+        assertThrows(IllegalArgumentException.class, () -> service.verify("not-base64!!!"));
+    }
 }
